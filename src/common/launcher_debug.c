@@ -81,7 +81,7 @@ bool launcher_capture_png(const char* path, int w, int h) {
 // Synthesize a click at logical window coords: warp the cursor (so backends
 // that sample SDL_GetMouseState see it) and push button events (so backends
 // that consume the event queue see it). Covers both ImGui and Clay.
-static void synth_click(LauncherPlatform* p, float x, float y) {
+static void synth_click(LauncherPlatform* p, float x, float y, int button) {
 #if defined(LNG_SDL3)
     SDL_WarpMouseInWindow(p->window, x, y);
 #else
@@ -106,7 +106,7 @@ static void synth_click(LauncherPlatform* p, float x, float y) {
     SDL_zero(e);
     e.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
     e.button.windowID = SDL_GetWindowID(p->window);
-    e.button.button = SDL_BUTTON_LEFT;
+    e.button.button = (Uint8)button;
     e.button.clicks = 1;
 #if defined(LNG_SDL3)
     e.button.x = x; e.button.y = y;
@@ -236,6 +236,18 @@ static bool launcher_debug_step_impl(LauncherPlatform* p, LauncherModel* m) {
         if (pl < 0) pl = 0;
         if (pl > LNG_MAX_PLAYERS - 1) pl = LNG_MAX_PLAYERS - 1;
         m->cfg_player = pl;
+    } else if (strncmp(c, "tab:", 4) == 0) {
+        // Open a player's tab on the dashboard (0-based), as a click on it does.
+        launcher_model_set_player_tab(m, atoi(c + 4));
+    } else if (strncmp(c, "start:", 6) == 0) {
+        // Choose a "Start from" entry by its place in the list; -1 is Power on.
+        launcher_model_select_start(m, atoi(c + 6));
+    } else if (strncmp(c, "disc:", 5) == 0) {
+        // Choose the disc to boot of a multi-disc title (0-based).
+        launcher_model_select_disc(m, atoi(c + 5));
+    } else if (strncmp(c, "cardtab:", 8) == 0) {
+        // Open a memory card's tab on the dashboard (0-based).
+        launcher_model_set_card_tab(m, atoi(c + 8));
     } else if (strncmp(c, "capbtn:", 7) == 0) {
         launcher_model_begin_capture(m, atoi(c + 7));   // rebind a player button (generic spec index)
     } else if (strncmp(c, "cappad:", 7) == 0) {
@@ -247,6 +259,30 @@ static bool launcher_debug_step_impl(LauncherPlatform* p, LauncherModel* m) {
         if (sscanf(c + 8, "%d,%d", &axis, &value) == 2) synth_pad_axis(axis, value);
     } else if (strncmp(c, "caphk:", 6) == 0) {
         launcher_model_begin_hk_capture(m, (LngHotkey)atoi(c + 6)); // rebind a hotkey
+    } else if (strncmp(c, "capassist:", 10) == 0) {
+        int action = 0, pad = 0;
+        if (sscanf(c + 10, "%d,%d", &action, &pad) == 2)
+            launcher_model_begin_assist_capture(m, action, pad != 0);
+    } else if (strncmp(c, "padbutton:", 10) == 0) {
+        SDL_Event event;
+        SDL_zero(event);
+        event.type = SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+        LNG_EVGBTN(event) = (Uint8)atoi(c + 10);
+        LNG_EVGBTNWHICH(event) = 1;
+        SDL_PushEvent(&event);
+        event.type = SDL_EVENT_GAMEPAD_BUTTON_UP;
+        SDL_PushEvent(&event);
+    } else if (strncmp(c, "padaxis:", 8) == 0) {
+        int axis = 0, value = 0;
+        if (sscanf(c + 8, "%d,%d", &axis, &value) == 2) {
+            SDL_Event event;
+            SDL_zero(event);
+            event.type = SDL_EVENT_GAMEPAD_AXIS_MOTION;
+            LNG_EVGAXIS(event) = (Uint8)axis;
+            LNG_EVGAXISVAL(event) = (Sint16)value;
+            LNG_EVGAXISWHICH(event) = 1;
+            SDL_PushEvent(&event);
+        }
     } else if (strncmp(c, "size:", 5) == 0) {
         int w = 0, h = 0;
         if (sscanf(c + 5, "%dx%d", &w, &h) == 2 && w > 0 && h > 0) {
@@ -255,7 +291,10 @@ static bool launcher_debug_step_impl(LauncherPlatform* p, LauncherModel* m) {
         }
     } else if (strncmp(c, "click:", 6) == 0) {
         float x = 0, y = 0;
-        if (sscanf(c + 6, "%f,%f", &x, &y) == 2) synth_click(p, x, y);
+        int button = SDL_BUTTON_LEFT;
+        if (sscanf(c + 6, "%f,%f,%d", &x, &y, &button) >= 2 &&
+            button >= SDL_BUTTON_LEFT && button <= SDL_BUTTON_X2)
+            synth_click(p, x, y, button);
     } else if (strncmp(c, "key:", 4) == 0) {
         if (strcmp(c + 4, "escape") == 0) synth_key(p, SDLK_ESCAPE);
         else {
