@@ -126,8 +126,6 @@ static bool mouse_moved() {
     return io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f;
 }
 
-}
-
 /* Host navigation owns selection, so ImGui's keyboard focus cannot reveal it.
  * Reveal a changed selection once; an unchanged row must not fight mouse scroll. */
 void reveal_changed_row(bool reveal) {
