@@ -25,11 +25,21 @@ static int   g_cmd_count = 0;
 static int   g_cmd_index = 0;
 static int   g_wait_frames = 0;
 static bool  g_active = false;
+static bool  g_resume_after_launch = false;
+static int (*g_netplay_handler)(LauncherModel*, const char*);
+
+void launcher_debug_set_netplay_handler(int (*handler)(LauncherModel*, const char*)) {
+    g_netplay_handler = handler;
+}
 
 bool launcher_debug_active(void) { return g_active; }
 
-void launcher_debug_init(void) {
-    const char* s = SDL_getenv("LNG_SCRIPT");
+void launcher_debug_init_script(const char* s) {
+    g_resume_after_launch = false;
+    g_cmd_count = 0;
+    g_cmd_index = 0;
+    g_wait_frames = 0;
+    g_active = false;
     if (!s || !s[0]) return;
 
     snprintf(g_script, sizeof(g_script), "%s", s);
@@ -42,6 +52,11 @@ void launcher_debug_init(void) {
     }
     g_active = g_cmd_count > 0;
     if (g_active) fprintf(stderr, "[dbg] script: %d commands\n", g_cmd_count);
+}
+
+void launcher_debug_init(void) {
+    if (g_resume_after_launch) { g_resume_after_launch = false; return; }
+    launcher_debug_init_script(SDL_getenv("LNG_SCRIPT"));
 }
 
 bool launcher_capture_png(const char* path, int w, int h) {
@@ -214,8 +229,28 @@ static bool launcher_debug_step_impl(LauncherPlatform* p, LauncherModel* m) {
             launcher_model_set_view(m, LNG_VIEW_NETPLAY);
         }
         else if (strcmp(v, "lobby") == 0) launcher_model_set_view(m, LNG_VIEW_LOBBY);
+    } else if (strncmp(c, "netplay:", 8) == 0) {
+        const int result = g_netplay_handler ? g_netplay_handler(m, c + 8) : -1;
+        if (result == 0) --g_cmd_index; /* membership/RTT, never a wall cutoff */
+        else if (result < 0) {
+            fprintf(stderr, "[dbg] netplay command refused: %s\n", c + 8);
+            return true;
+        }
     } else if (strncmp(c, "mod-select:", 11) == 0) {
         m->mod_selected = atoi(c + 11);
+    } else if (strncmp(c, "mod-option:", 11) == 0) {
+        char option[RECOMP_LAUNCHER_MOD_ID_MAX];
+        const char* value = strchr(c + 11, ':');
+        RecompLauncherCModFeature feature;
+        if (value && (size_t)(value - (c + 11)) < sizeof option && m->mods &&
+            m->mods->feature_get && m->mods->feature_set_option &&
+            m->mods->feature_get(m->mods->ctx, m->mod_selected, &feature)) {
+            memcpy(option, c + 11, (size_t)(value - (c + 11)));
+            option[value - (c + 11)] = 0;
+            if (!m->mods->feature_set_option(m->mods->ctx, feature.package_id,
+                                              feature.id, option, value + 1))
+                fprintf(stderr, "Launcher script: mod option rejected: %s\n", option);
+        }
     } else if (strncmp(c, "resource-import:", 16) == 0) {
         char resource[RECOMP_LAUNCHER_MOD_ID_MAX];
         const char* path = strchr(c + 16, ':');
@@ -226,6 +261,9 @@ static bool launcher_debug_step_impl(LauncherPlatform* p, LauncherModel* m) {
             resource[path - (c + 16)] = 0;
             launcher_model_import_mod_resource(m, feature.package_id, feature.id, resource, path + 1);
         }
+    } else if (strncmp(c, "import-save:", 12) == 0) {
+        // The Saves row's Import, without its file dialog.
+        launcher_model_import_sram(m, c + 12);
     } else if (strcmp(c, "wait-ready") == 0) {
         if (m->setup_preparing) --g_cmd_index;
     } else if (strncmp(c, "player:", 7) == 0) {
@@ -251,7 +289,11 @@ static bool launcher_debug_step_impl(LauncherPlatform* p, LauncherModel* m) {
     } else if (strncmp(c, "capbtn:", 7) == 0) {
         launcher_model_begin_capture(m, atoi(c + 7));   // rebind a player button (generic spec index)
     } else if (strncmp(c, "cappad:", 7) == 0) {
-        launcher_model_begin_pad_capture(m, atoi(c + 7));
+        int button = 0, slot = 0;
+        if (sscanf(c + 7, "%d,%d", &button, &slot) >= 1) {
+            launcher_model_begin_pad_capture(m, button);
+            m->capture_slot = slot == 1 ? 1 : 0;
+        }
     } else if (strncmp(c, "padbutton:", 10) == 0) {
         synth_pad_button(atoi(c + 10));
     } else if (strncmp(c, "padaxis:", 8) == 0) {
@@ -331,6 +373,13 @@ static bool launcher_debug_step_impl(LauncherPlatform* p, LauncherModel* m) {
 
 void launcher_debug_step(LauncherPlatform* p, LauncherModel* m) {
     if (launcher_debug_step_impl(p, m)) m->action = LNG_ACTION_QUIT;
+    /* Complete only the awaited event, whether LAUNCH arrived before this
+     * step or synchronously inside netplay:play. Never execute the next
+     * command over a successful launch; a returned launcher may do that. */
+    if (g_active && m->action == LNG_ACTION_LAUNCH && g_cmd_index < g_cmd_count &&
+        strcmp(g_cmds[g_cmd_index], "netplay:wait-start") == 0)
+        ++g_cmd_index;
+    if (g_active && m->action == LNG_ACTION_LAUNCH) g_resume_after_launch = true;
 }
 
 bool launcher_debug_step_pending(LauncherPlatform* p) {
