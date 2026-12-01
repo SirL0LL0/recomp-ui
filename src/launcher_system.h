@@ -30,12 +30,15 @@
 #include "consoles/snes/snes_profile.h"
 #include "consoles/psx/psx_profile.h"
 #include "consoles/ps2/ps2_profile.h"
+#include "consoles/psp/psp_profile.h"
+#include "consoles/psvita/psvita_profile.h"
 #include "consoles/gba/gba_profile.h"
 #include "consoles/n64/n64_profile.h"
 #include "consoles/nes/nes_profile.h"
 #include "consoles/genesis/genesis_profile.h"
 #include "consoles/gb/gb_profile.h"
 #include "consoles/nds/nds_profile.h"
+#include "consoles/3ds/3ds_profile.h"
 #include "consoles/vb/vb_profile.h"
 #include "consoles/cdi/cdi_profile.h"
 #include "consoles/3do/3do_profile.h"
@@ -69,6 +72,8 @@ LNG_STUB_PROFILE(smsgg,  "MASTER SYSTEM",      "ROM");
 // launcher_profile_apply() accepts. Returns NULL if unknown.
 static inline const SystemProfile* launcher_system_by_id(const char* name) {
     if (!name || !name[0]) return NULL;
+    if (launcher_console_is_psvita(name)) return &kSystemProfileVita;
+    if (launcher_console_is_psp(name)) return &kSystemProfilePsp;
     if (launcher_console_is_ps2(name)) return &kSystemProfilePs2;
     if (launcher_console_is_psx(name))  return &kSystemProfilePsx;
     if (launcher_console_is_snes(name)) return &kSystemProfileSnes;
@@ -79,6 +84,7 @@ static inline const SystemProfile* launcher_system_by_id(const char* name) {
     if (launcher_console_is_gbc(name))  return &kSystemProfileGbc;
     if (launcher_console_is_gb(name))   return &kSystemProfileGb;
     if (launcher_console_is_nds(name))  return &kSystemProfileNds;
+    if (launcher_console_is_3ds(name))  return &kSystemProfile3ds;
     if (launcher_console_is_cdi(name))  return &kSystemProfileCdi;
     if (launcher_console_is_3do(name))  return &kSystemProfile3do;
     if (lps_streq_ci(name, "smsgg") || lps_streq_ci(name, "sms") || lps_streq_ci(name, "gg"))
@@ -97,6 +103,8 @@ static inline const SystemProfile* launcher_system_by_id(const char* name) {
 static inline const SystemProfile* launcher_system_infer(const RecompLauncherCGameInfo* gi) {
     if (gi && gi->platform && gi->platform[0]) {
         if (lps_streq_ci(gi->platform, "PHILIPS CD-I")) return &kSystemProfileCdi;
+        if (lps_streq_ci(gi->platform, "PLAYSTATION VITA")) return &kSystemProfileVita;
+        if (lps_streq_ci(gi->platform, "PSP")) return &kSystemProfilePsp;
         if (lps_streq_ci(gi->platform, "PLAYSTATION 2")) return &kSystemProfilePs2;
         if (lps_streq_ci(gi->platform, "PLAYSTATION"))       return &kSystemProfilePsx;
         if (lps_streq_ci(gi->platform, "SUPER NINTENDO"))    return &kSystemProfileSnes;
@@ -120,6 +128,7 @@ static inline const SystemProfile* launcher_system_infer(const RecompLauncherCGa
         if (lps_streq_ci(gi->platform, "GAME BOY COLOR"))    return &kSystemProfileGbc;
         if (lps_streq_ci(gi->platform, "GAME BOY"))          return &kSystemProfileGb;
         if (lps_streq_ci(gi->platform, "NINTENDO DS"))       return &kSystemProfileNds;
+        if (lps_streq_ci(gi->platform, "NINTENDO 3DS"))      return &kSystemProfile3ds;
         if (lps_streq_ci(gi->platform, "3DO"))               return &kSystemProfile3do;
         if (lps_streq_ci(gi->platform, "MASTER SYSTEM"))     return &kSystemProfile_smsgg;
         if (lps_streq_ci(gi->platform, "VIRTUAL BOY"))       return &kSystemProfile_vb;

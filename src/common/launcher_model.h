@@ -240,6 +240,8 @@ typedef struct {
     const char* sram_path;           // borrowed; NULL when the game has no SRAM
     const char* (*native_save_path_cb)(void* ctx, const char* rom_path);
     void* native_save_path_ctx;
+    size_t native_save_bytes;        // 0 = any nonempty raw save may be imported
+    char sram_status[256];           // result of the last import, shown on the save row
 
     // ---- NES-style capabilities (borrowed from RecompLauncherCGameInfo) ----
     bool        has_solar_sensor;    // Solar sensor panel in Settings
@@ -288,6 +290,8 @@ typedef struct {
     int (*disc_verify_cb)(const char* disc_path, RecompLauncherCDiscVerify* out);
     int (*import_sbi_cb)(const char*, const char*, char*, size_t, char*, size_t);
     const RecompCardManager* card_manager;
+    const RecompLauncherCCardPaths* card_paths;
+    char        card_path_error[2][256];
     int (*memcard_inspect_cb)(const char* card_path, RecompLauncherCMemcard* out);
     int (*bios_verify_cb)(const char* bios_path, RecompLauncherCBiosVerify* out);
     /* GameInfo.bios_verify_for_rom: preferred over bios_verify_cb, and also
@@ -383,11 +387,17 @@ typedef struct {
     // brain — see recomp_launcher.h) on init and on every ROM/save change.
     // A NULL callback leaves tpak_inspected false and the card shows the
     // bare file name with the neutral cartridge tint.
+    const RecompLauncherCCartridgeLibrary *cartridge_library;
     int  tpak_slots;                 // borrowed; 0 => "tpak" panel never composes
     int (*tpak_inspect_cb)(const char* rom_path, const char* save_path,
                            RecompLauncherCTpak* out);
     RecompLauncherCTpak tpak_info[RECOMP_LAUNCHER_MAX_TPAKS];
     bool tpak_inspected[RECOMP_LAUNCHER_MAX_TPAKS];
+    // The last cartridge or save the host refused for this slot (kept file unchanged); "" none.
+    char tpak_refusal[RECOMP_LAUNCHER_MAX_TPAKS][192];
+    bool require_tpak_files;
+    bool tpak_rom_readable[RECOMP_LAUNCHER_MAX_TPAKS];
+    bool tpak_save_readable[RECOMP_LAUNCHER_MAX_TPAKS];
 
     // ---- audio output device picker (GameInfo.audio_device_labels) --------
     const char* const* audio_device_labels;   // borrowed; NULL/0 => no device row
@@ -481,6 +491,7 @@ typedef struct {
     const char* const* assist_binding_labels;
     int assist_binding_count;
     bool assist_pad_only;
+    unsigned assist_key_disabled_mask;
     int assist_direct_pad_bind_action;
     const char* credits_text;
     int assist_fast_forward_min;
@@ -499,6 +510,8 @@ typedef struct {
     // Dashboard controller cards use launcher_model_visible_player_count()
     // (PSX multitap may hide seats 5+).
     int         player_count;
+    unsigned    controller_port_mask;
+    const RecompLauncherCFixedController* fixed_controller;
     // Memory-card slots the GAME uses (GameInfo.memcard_slots; 0 = profile
     // default). Read through launcher_model_memcard_slot_count().
     int         memcard_slots;
@@ -553,6 +566,7 @@ typedef struct {
     int         num_rom_patterns;
     const char* rom_filter_desc;
     bool     has_frame_interp;
+    int      interp_fps_count;
     bool     has_spu_hq;
     bool     has_rewind_depth;
     bool     has_vsync;
@@ -791,6 +805,8 @@ typedef struct {
      * chat panel has scrolled to (so a new line scrolls the list once). */
     char      netplay_chat_edit[256];
     uint32_t  netplay_chat_seen_seq;
+    uint32_t  netplay_chat_latest_seq; /* detects a cleared/restarted room log */
+    int       netplay_room_tab;       /* 0 cartridges, 1 chat; title opt-in */
     bool      netplay_chat_focus; /* refocus the input after Enter sends */
     /* Server chat (per-game, on the lobby browser page): same three. */
     char      netplay_schat_edit[256];
@@ -1207,6 +1223,11 @@ void launcher_model_clear_sram(LauncherModel* m);
 
 // ---- PSX memory-card slots (SAVE_MEMCARD only; no-op guarded by slot range) ----
 void launcher_model_set_memcard_path(LauncherModel* m, int slot, const char* path);
+/* Host-managed path slots, distinct from PS1 inspection/formatting. A rejected
+ * edit leaves Settings unchanged and supplies card_path_error[slot]. */
+int launcher_model_host_card_slot_count(const LauncherModel* m);
+int launcher_model_select_card_path(LauncherModel* m, int slot, const char* path,
+                                    int create);
 // Block bitmask (bit i = block i occupied) the Save panel paints for one slot:
 // real inspect result, else blank for a freshly formatted card or for any slot
 // on a host that inspects real cards, else the SaveProbeFn / placeholder path.
@@ -1235,6 +1256,10 @@ int  launcher_model_visible_player_count(const LauncherModel* m);
  * console. 0 means no strip and one card: a one-player title, or cards
  * hidden by lock_device. */
 int  launcher_model_player_tabs(const LauncherModel* m);
+/* Physical port for a dashboard tab, or -1 for an out-of-range tab. */
+int  launcher_model_controller_port(const LauncherModel* m, int tab);
+const RecompLauncherCFixedController* launcher_model_fixed_controller(
+    const LauncherModel* m, int port);
 /* The open tab, 0-based and always inside the strip: when Multitap is turned
  * off while a later player's tab is open, it reads as the last tab left. */
 int  launcher_model_player_tab(const LauncherModel* m);
@@ -1289,6 +1314,9 @@ void launcher_model_toggle_tpak(LauncherModel* m, int slot);
 // True when the slot is enabled (resolves the tri-state tpak_enabled field:
 // >0 on, <0 off, 0 unset => on iff a cartridge is inserted).
 bool launcher_model_tpak_enabled(const LauncherModel* m, int slot);
+unsigned launcher_model_n64_pak_options(void);
+int launcher_model_n64_pak_kind(const LauncherModel* m, int port);
+void launcher_model_set_n64_pak_kind(LauncherModel* m, int port, int kind);
 
 // ---- audio output device (num_audio_devices only) ----
 // Adopt a device by its host-enumerated display name; NULL/"" => system
@@ -1416,6 +1444,10 @@ void launcher_model_setup_start_bios_regen(LauncherModel* m);
 bool launcher_model_can_finish_setup(const LauncherModel* m);
 // True when BIOS (if required) and ROM/disc are ready to launch (incl. fingerprint).
 bool launcher_model_can_launch(const LauncherModel* m);
+/* Zero-based first Transfer Pak blocking Play, or -1. */
+int launcher_model_tpak_blocking_port(const LauncherModel* m);
+void launcher_model_refresh_tpak_files(LauncherModel* m);
+bool launcher_model_tpak_file_readable(const char* path);
 // Dashboard Mods entry requires a fully verified disc and no regional handoff.
 bool launcher_model_can_open_mods(const LauncherModel* m);
 
