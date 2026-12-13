@@ -1,8 +1,8 @@
 // recomp_launcher.h — C-callable entry point for the recomp-ui launcher.
 //
 // A host app's C main() can't speak the C++ Dear ImGui launcher internals
-// directly, so this shim wraps it: it creates its own SDL/GL window, runs the
-// launcher, maps a plain-C settings struct in/out, and tears the window down —
+// directly, so this shim wraps it: it creates or borrows an SDL window, runs
+// the launcher, maps a plain-C settings struct in/out, and releases its GL context —
 // leaving the host to just seed/read the struct and pick up the chosen ROM
 // path.
 
@@ -45,6 +45,11 @@ extern "C" {
 #define RECOMP_LAUNCHER_HAS_NATIVE_MOUSE_CAP 1
 #define RECOMP_LAUNCHER_HAS_NEGCON_MODE 1
 #define RECOMP_LAUNCHER_PAD_MODE_NEGCON 3
+/* pad_mode 4: a DualShock held in analog mode (no Analog-button toggle), the
+ * per-seat form of a title's analog lock. Offered only when the host sets
+ * RecompLauncherCGameInfo.has_analog_hold_mode. */
+#define RECOMP_LAUNCHER_HAS_ANALOG_HOLD_MODE 1
+#define RECOMP_LAUNCHER_PAD_MODE_ANALOG_HOLD 4
 #define RECOMP_LAUNCHER_HAS_GUNCON_SOURCE 1
 #define RECOMP_LAUNCHER_SRC_GUNCON 4
 #define RECOMP_LAUNCHER_HAS_NATIVE_PERIPHERAL_CAPS 1
@@ -1149,6 +1154,18 @@ typedef struct RecompLauncherCModResource {
 static inline int recomp_mod_resource_is_managed(const RecompLauncherCModResource* resource) {
     return resource && strcmp(resource->format, "managed") == 0;
 }
+/* Optional host-defined settings recipes. IDs are stable; empty current ID
+ * means Custom. Apply only the settings owned by the recipe. */
+typedef struct RecompLauncherCModPreset {
+    char id[64];
+    char name[96];
+    char description[512];
+} RecompLauncherCModPreset;
+
+typedef struct RecompLauncherCMsuPack {
+    const char* id;
+    const char* name;
+} RecompLauncherCMsuPack;
 
 typedef struct RecompLauncherCModProvider {
     void* ctx;
@@ -1162,6 +1179,7 @@ typedef struct RecompLauncherCModProvider {
     int (*version_get)(void* ctx, const char* package_id, int index,
                        RecompLauncherCModVersion* out);
     /* Mutations return 1 on success and 0 on failure. */
+    /* Optional. NULL hides installation in both feature and package views. */
     int (*install_archive)(void* ctx, const char* archive_path);
     int (*remove_package)(void* ctx, const char* package_id, const char* version);
     int (*set_enabled)(void* ctx, const char* package_id, int enabled);
@@ -1246,15 +1264,18 @@ typedef struct RecompLauncherCModProvider {
      * Source compatibility for statically paired builds, not an older binary
      * provider object: this struct has no negotiated byte size. */
     int commit_worker_safe;
-    /* Optional warm-launch/preparation contract, paired with commit_worker_safe.
-     * try_commit never prepares resources or performs heavy reads: 1 means an
-     * authoritative prepared plan was committed, 0 requires commit on the
-     * worker, and -1 is a failure reported by last_error. A UI path match is
-     * not proof of readiness. The provider validates its complete input ticket.
+    /* Optional warm-launch/preparation contract, paired with commit_worker_safe
+     * or prepare_with_progress.
+     * try_commit never prepares resources or performs heavy reads. For legacy
+     * worker commits, 1 means an authoritative prepared plan was committed;
+     * with prepare_with_progress it means media-ready only, with the ordinary
+     * UI-thread commit still required for PLAY. Zero requests the selected
+     * worker callback; -1 reports failure through last_error. A UI path match
+     * is not proof of readiness. Validate the complete input ticket.
      * preparation_revision is a cheap, non-mutating generation for selection,
      * options, sources and catalog changes; it stays stable during commit.
-     * With BOTH callbacks present, the preboot offline UI may call commit when
-     * the selected effective image or revision changes, before PLAY is pressed.
+     * With BOTH callbacks present, the preboot offline UI may run the selected
+     * worker callback when the effective image or revision changes, before PLAY.
      * Such preparation does not launch. Provider access remains exclusive while
      * the owned worker runs; close joins before ctx can die. NULL callbacks
      * preserve commit-only behavior, as do netplay and in-session launches.
@@ -1284,6 +1305,33 @@ typedef struct RecompLauncherCModProvider {
                                    const char* path, const char* image_path,
                                    void (*progress)(void*, float, const char*),
                                    void* progress_user, char* error, size_t error_size);
+    /* Optional preboot offline preparation-only worker. This takes precedence
+     * over commit_with_progress and commit_worker_safe: only this callback
+     * and last_error run on the joined worker; ordinary commit always runs on
+     * the UI thread for PLAY, after preparation succeeds. Automatic preparation
+     * does not call commit. Close, cancellation or failure never calls commit.
+     * In-session and netplay commits remain synchronous and do not use this.
+     *
+     * With this callback, try_commit's result 1 means the complete media ticket
+     * is ready (not that settings were committed); 0 requests this preparation
+     * callback, and -1 reports failure. For PLAY it is checked again after the
+     * worker joins and before commit; a changed ticket refuses launch without
+     * committing settings. It remains cheap and must not prepare or perform
+     * heavy reads. Automatic preparation needs try_commit plus
+     * preparation_revision; explicit PLAY also supports this callback alone.
+     * The report/cancellation and exclusive-access contract matches
+     * commit_with_progress above. Source-compatible for statically paired
+     * builds only: this struct does not negotiate an older binary size. */
+    int (*prepare_with_progress)(void* ctx, const char* image_path,
+        int (*report)(void* report_ctx, float fraction, const char* text),
+        void* report_ctx);
+    /* Opt-in: all four callbacks and a positive count are required to show
+     * the picker. Existing hosts get no presets or UI by default. Apply is
+     * transactional on failure; normal provider commit persists mod changes. */
+    int (*preset_count)(void* ctx);
+    int (*preset_get)(void* ctx, int index, RecompLauncherCModPreset* out);
+    const char* (*preset_current)(void* ctx, const RecompLauncherCSettings* settings);
+    int (*preset_apply)(void* ctx, const char* id, RecompLauncherCSettings* settings);
 } RecompLauncherCModProvider;
 #define RECOMP_LAUNCHER_HAS_QUICK_MODS 1
 /* RecompLauncherCModFeature carries forces_vsync_off. */
@@ -1291,6 +1339,156 @@ typedef struct RecompLauncherCModProvider {
 #define RECOMP_LAUNCHER_HAS_WORKER_MOD_COMMIT 1
 #define RECOMP_LAUNCHER_HAS_PREPARED_MOD_COMMIT 1
 #define RECOMP_LAUNCHER_HAS_MOD_PREPARATION_PROGRESS 1
+#define RECOMP_LAUNCHER_HAS_PREPARE_ONLY_MODS 1
+
+/* ---- opt-in custom content ----------------------------------------------
+ * Games own content formats, conversion, installation and paths. This surface
+ * presents their cached catalog and asynchronous importer; it is independent
+ * of the schema-driven Mods view and never assumes a package format. */
+#define RECOMP_LAUNCHER_HAS_CUSTOM_CONTENT 1
+#define RECOMP_LAUNCHER_CONTENT_ID_MAX 96
+#define RECOMP_LAUNCHER_CONTENT_PATH_MAX 1024
+#define RECOMP_LAUNCHER_HAS_CUSTOM_CONTENT_REVIEW 1
+#define RECOMP_LAUNCHER_CONTENT_REVIEW_MAX_FIELDS 256
+
+typedef struct RecompLauncherCCustomContentType {
+    char id[RECOMP_LAUNCHER_CONTENT_ID_MAX];
+    char label[128];
+    char description[512];
+    /* Comma-separated picker patterns, e.g. "*.json,*.zip". Advisory only:
+     * the host must validate selected input, including folder contents. */
+    char file_patterns[128];
+    char file_description[128];
+    int directory; /* 1 selects a folder; 0 selects a file. */
+    int review_only; /* Optional: begin a host review without an initial source picker. */
+} RecompLauncherCCustomContentType;
+
+typedef struct RecompLauncherCCustomContentEntry {
+    char id[RECOMP_LAUNCHER_CONTENT_ID_MAX];
+    char name[128];
+    char kind[96];
+    char description[512];
+    char path[RECOMP_LAUNCHER_CONTENT_PATH_MAX];
+    char status[256];
+    int has_error;
+    /* Optional informational notice; independent of a pack validation error. */
+    char notice[128];
+    char notice_tooltip[1024];
+    int removable;
+} RecompLauncherCCustomContentEntry;
+
+typedef enum RecompLauncherCCustomContentState {
+    RECOMP_CONTENT_IDLE = 0,
+    RECOMP_CONTENT_BUSY = 1,
+    RECOMP_CONTENT_SUCCEEDED = 2,
+    RECOMP_CONTENT_FAILED = 3,
+    RECOMP_CONTENT_NEEDS_INPUT = 4,
+} RecompLauncherCCustomContentState;
+
+typedef struct RecompLauncherCCustomContentStatus {
+    int state; /* RecompLauncherCCustomContentState */
+    int progress; /* -1 indeterminate, otherwise 0..100. */
+    char message[256];
+    char detail[1024];
+} RecompLauncherCCustomContentStatus;
+
+typedef enum RecompLauncherCCustomContentFieldType {
+    RECOMP_CONTENT_FIELD_TEXT = 0,
+    RECOMP_CONTENT_FIELD_CHOICE = 1,
+    RECOMP_CONTENT_FIELD_FILE = 2,
+} RecompLauncherCCustomContentFieldType;
+
+typedef struct RecompLauncherCCustomContentField {
+    char id[RECOMP_LAUNCHER_CONTENT_ID_MAX];
+    char label[128];
+    char description[512];
+    char value[256];
+    int type; /* RecompLauncherCCustomContentFieldType */
+    int option_count; /* CHOICE only; review_option_get copies each option. */
+    /* FILE only. TEXT/CHOICE continue to use value unchanged. */
+    char path[RECOMP_LAUNCHER_CONTENT_PATH_MAX];
+    char file_patterns[128];
+    char file_description[128];
+} RecompLauncherCCustomContentField;
+
+typedef struct RecompLauncherCCustomContentOption {
+    char value[256];
+    char label[256];
+} RecompLauncherCCustomContentOption;
+
+typedef struct RecompLauncherCCustomContentValue {
+    char id[RECOMP_LAUNCHER_CONTENT_ID_MAX];
+    char value[256];
+    char path[RECOMP_LAUNCHER_CONTENT_PATH_MAX]; /* FILE only */
+} RecompLauncherCCustomContentValue;
+
+typedef struct RecompLauncherCCustomContentProvider {
+    void* ctx;
+    const char* description;
+    int (*type_count)(void* ctx);
+    int (*type_get)(void* ctx, int index, RecompLauncherCCustomContentType* out);
+    int (*entry_count)(void* ctx);
+    int (*entry_get)(void* ctx, int index, RecompLauncherCCustomContentEntry* out);
+    /* Return 1 once queued, 0 on rejection (last_error explains why).
+     * Called on the UI thread: copy arguments and start a host-owned worker;
+     * never parse, convert or copy content here. image_path is the launcher's
+     * selected base image, possibly empty, for host identity/conversion gates.
+     * display_name is the user's title only, never a destination path. The
+     * host validates it and uses an independent safe installation identifier.
+     * One job at a time; reject a second start while BUSY or NEEDS_INPUT. */
+    int (*import_start)(void* ctx, const char* type_id, const char* source_path,
+                        const char* image_path, const char* display_name);
+    /* Copy a cached, synchronized snapshot; return 1 on success. Queries and
+     * count/get above run on the UI thread and must remain cheap while a worker
+     * runs. Successful imports update the host's cached installed catalog.
+     * BUSY and NEEDS_INPUT prevent PLAY. Host keeps ctx alive and joins workers before
+     * destroying the provider, including when the launcher window is closed. */
+    int (*import_status)(void* ctx, RecompLauncherCCustomContentStatus* out);
+    /* Optional. Empty entry_id opens the content root; otherwise open the
+     * containing folder for that stable catalog id. Return 1 on success, 0
+     * with last_error on failure. The host owns platform/path decisions. */
+    int (*open_folder)(void* ctx, const char* entry_id);
+    const char* (*last_error)(void* ctx);
+    /* Optional interactive review. Count/get copy cached snapshots and stay
+     * cheap on the UI thread. Publish at most REVIEW_MAX_FIELDS fields before
+     * entering NEEDS_INPUT; keep their identities/schema stable until review
+     * exits. UI copies defaults once and preserves edits during polling and
+     * validation failures. This group is invisible when callbacks are NULL.
+     * CHOICE fields additionally require review_option_get. */
+    int (*review_field_count)(void* ctx);
+    int (*review_field_get)(void* ctx, int index, RecompLauncherCCustomContentField* out);
+    int (*review_option_get)(void* ctx, const char* field_id, int index,
+                             RecompLauncherCCustomContentOption* out);
+    /* Return 1 after copying values and queueing work (set BUSY before return).
+     * Return 0 on validation failure, retain NEEDS_INPUT, and explain through
+     * last_error. Never run conversion or installation on the UI thread. */
+    int (*review_submit)(void* ctx, const RecompLauncherCCustomContentValue* values,
+                         int count);
+    /* Return 1 after cancelling review (publish IDLE before return), 0 with
+     * last_error on failure. Closing the launcher still uses host lifecycle. */
+    int (*review_cancel)(void* ctx);
+    /* Explicit user removal; host protects bundled content and validates paths. */
+    int (*remove_entry)(void* ctx, const char* entry_id);
+    /* Optional cheap UI-thread query after SUCCEEDED. Refreshes the selected
+     * image through ordinary fingerprinting; never bypasses launch checks. */
+    int (*resolve_image)(void* ctx, char* out, size_t capacity);
+} RecompLauncherCCustomContentProvider;
+
+/* Copy live choices so import refreshes never invalidate UI-owned strings. */
+typedef struct RecompLauncherCMusicChoice {
+    char id[96];
+    char name[128];
+} RecompLauncherCMusicChoice;
+typedef struct RecompLauncherCMusicProvider {
+    void* ctx;
+    int (*choice_count)(void* ctx);
+    int (*choice_get)(void* ctx, int index, RecompLauncherCMusicChoice* out);
+    const char* (*selected)(void* ctx);
+    int (*select)(void* ctx, const char* id);
+    const char* description;
+    const char* import_type_id;
+    const char* folder_type_id;
+} RecompLauncherCMusicProvider;
 
 // Plain-C mirror of the launcher's internal settings (bools as int).
 struct RecompLauncherCSettings {
@@ -1309,7 +1507,7 @@ struct RecompLauncherCSettings {
     int  skip_launcher;     // bool: boot straight to the game next time
     int  msu1_enabled;      // bool
     char msu1_dir[512];
-    int  pad_mode[RECOMP_LAUNCHER_MAX_PLAYERS];    // per player: 0=Hybrid, 1=Analog(DualShock), 2=D-Pad(digital), 3=neGcon (PSX, RECOMP_LAUNCHER_PAD_MODE_NEGCON)
+    int  pad_mode[RECOMP_LAUNCHER_MAX_PLAYERS];    // per player: 0=Hybrid, 1=Analog(DualShock), 2=D-Pad(digital), 3=neGcon (PSX, RECOMP_LAUNCHER_PAD_MODE_NEGCON), 4=DualShock held analog (PSX, RECOMP_LAUNCHER_PAD_MODE_ANALOG_HOLD)
     int  aspect_index;      // 0 = 4:3, 1 = 16:9, 2 = 21:9
 
     // ---- deeper PSX-style settings (capability-gated; see RecompLauncherCGameInfo
@@ -1659,7 +1857,18 @@ struct RecompLauncherCSettings {
      * left on by accident. 0 = off (the default, and what a zero-initialized
      * host predating this field gets). Appended for ABI stability. */
     int  record_replay;
+    /* Stable OS device identity (SHA-256 of model + path/serial), never an
+     * SDL instance number. "manual" requires a fresh explicit selection when
+     * no stable physical identity is available. Empty keeps legacy GUID lookup.
+     * Friendly names remain useful while a saved device is disconnected.
+     * Tail-only extension: existing settings offsets remain unchanged. */
+    char player_gamepad_identity[RECOMP_LAUNCHER_MAX_PLAYERS][65];
+    char player_gamepad_name[RECOMP_LAUNCHER_MAX_PLAYERS][64];
+    /* Host-defined bundled MSU pack ID; empty means the custom path above.
+     * Only used by hosts supplying GameInfo.msu1_packs. */
+    char msu1_pack[64];
 };
+#define RECOMP_LAUNCHER_HAS_PLAYER_GAMEPAD_IDENTITY 1
 #define RECOMP_LAUNCHER_HAS_ZAPPER_SETTINGS 1
 
 /* Largest run-ahead depth the launcher will offer for
@@ -1741,6 +1950,10 @@ typedef struct RecompLauncherCBiosVerify {
  * pct is 0..1 when known; negative means indeterminate. message may be NULL. */
 typedef void (*RecompLauncherCPrepareProgressFn)(void* ctx, float pct,
                                                  const char* message);
+/* Cooperative preparation reports return zero after Cancel/window close.
+ * Hosts check between bounded work units and before publishing their cache. */
+typedef int (*RecompLauncherCPrepareReportFn)(void* ctx, float pct,
+                                             const char* message);
 
 typedef struct RecompLauncherCMemcard {
     int           valid;          // 128 KB + "MC" magic present
@@ -1759,6 +1972,15 @@ typedef struct RecompLauncherCCardPathSlot {
     const char* filter_description;
 } RecompLauncherCCardPathSlot;
 
+/* One host card inspection (RecompLauncherCCardPaths.inspect). */
+typedef struct RecompLauncherCCardInfo {
+    int  valid;        /* 1: the host can use this card; 0: refused (status says why) */
+    int  capacity;     /* units the card holds (blocks); 0 = unknown: no usage bar */
+    int  used;         /* units in use, 0..capacity */
+    char status[160];  /* UTF-8 line shown under the usage bar; may be empty */
+} RecompLauncherCCardInfo;
+#define RECOMP_LAUNCHER_HAS_HOST_CARD_INSPECT 1
+
 typedef struct RecompLauncherCCardPaths {
     const RecompLauncherCCardPathSlot* slots;
     int slot_count;                    /* 1..2, the Settings storage capacity */
@@ -1773,6 +1995,39 @@ typedef struct RecompLauncherCCardPaths {
      * file is validated before its path is adopted. No built-in formatting. */
     int (*create)(void* ctx, int slot, const char* path,
                   char* error, size_t error_size);
+    /* Optional, appended: nonzero gives every slot the Enabled switch of the
+     * PlayStation card screen, with its meaning. The state is
+     * Settings.memcard_enabled[slot] with that field's encoding (in: 1 on,
+     * -1 off, 0 unset = on; back: read it as > 0). A disabled slot keeps its
+     * path and the host presents no card to the guest. A switched slot has
+     * no Eject button: turning Enabled off is how its card is disconnected,
+     * and Restore Defaults clears the path. Zero (older hosts): no switch,
+     * Eject clears the path, and this mode never reads memcard_enabled. */
+    int enable_switch;
+    /* Optional, appended: reads the card at a non-empty path and fills info
+     * (capacity, used, status). Return 0 when info is filled; nonzero when
+     * the host has nothing to report (the slot then draws as without an
+     * inspector and never blocks). Read only: no dialogs, writes or creation.
+     * An enabled slot whose card reports valid = 0 disables PLAY and shows
+     * the status as the reason. Called at launcher start, after each accepted
+     * path, after Restore Defaults and before a launch. */
+    int (*inspect)(void* ctx, int slot, const char* path,
+                   RecompLauncherCCardInfo* info);
+    /* Optional: resolve an enabled empty slot to a host-owned default card.
+     * The host may reuse or exclusively create its default image, returning 0
+     * and a non-empty UTF-8 path, or nonzero with error. Called at startup,
+     * when enabling an empty slot, after defaults and before launch; never in
+     * session. Explicit paths are never passed here. Failure blocks PLAY.
+     * Hosts without this callback retain their existing empty-slot meaning. */
+    int (*resolve_empty)(void* ctx, int slot, char* path, size_t path_size,
+                         char* error, size_t error_size);
+    /* Optional import of a player-selected card/save into a host-owned card.
+     * Called only for a non-empty Browse selection, before validate. Return
+     * zero and a non-empty output path on success. The original stays read-only.
+     * Null preserves direct path selection. Creation never calls this hook. */
+    int (*import_file)(void* ctx, int slot, const char* source,
+                       char* output, size_t output_size,
+                       char* error, size_t error_size);
 } RecompLauncherCCardPaths;
 
 // One Transfer Pak slot's inspection result (filled by the tpak_inspect
@@ -1861,6 +2116,84 @@ typedef struct RecompLauncherCRomRevision {
     const char* note;        /* shown when this one is picked; NULL: none */
 } RecompLauncherCRomRevision;
 
+#define RECOMP_LAUNCHER_HAS_ROM_SOURCES 1
+#define RECOMP_LAUNCHER_MAX_ROM_SOURCES 8
+enum {
+    RECOMP_LAUNCHER_ROM_SOURCE_MISSING = 0,
+    RECOMP_LAUNCHER_ROM_SOURCE_VERIFIED = 1,
+    RECOMP_LAUNCHER_ROM_SOURCE_INVALID = 2
+};
+/* Optional Home source tabs. The host reuses its existing image verifier and
+ * persistence; get is a lightweight snapshot, not a new verification pass.
+ * Exactly one source is primary and uses the launcher's existing ROM model.
+ * Other sources never replace the ROM returned by the launcher. */
+typedef struct RecompLauncherCRomSource {
+    char label[128];
+    char path[1024];
+    char status_text[256];
+    char boxart_path[1024]; /* absolute, or relative to the launcher assets */
+    int required;
+    int primary;
+    int status;
+    const char* const* patterns;
+    int num_patterns;
+    const char* filter_desc;
+} RecompLauncherCRomSource;
+typedef struct RecompLauncherCRomSourceProvider {
+    void* ctx;
+    int (*count)(void* ctx); /* 1..RECOMP_LAUNCHER_MAX_ROM_SOURCES */
+    int (*get)(void* ctx, int index, RecompLauncherCRomSource* out);
+    /* 1 accepted, 0 refused. get must expose the attempted path/status on
+     * refusal so the tab can explain an invalid selection. Borrowed filter
+     * strings and this provider must outlive the launcher call. */
+    int (*set_path)(void* ctx, int index, const char* path);
+    const char* (*last_error)(void* ctx);
+} RecompLauncherCRomSourceProvider;
+
+#define RECOMP_LAUNCHER_HAS_SAVE_IMPORTS 1
+enum {
+    RECOMP_LAUNCHER_SAVE_IMPORT_EMPTY = 0,
+    RECOMP_LAUNCHER_SAVE_IMPORT_INVALID = 1,
+    RECOMP_LAUNCHER_SAVE_IMPORT_READY = 2,
+    RECOMP_LAUNCHER_SAVE_IMPORT_DONE = 3
+};
+typedef struct RecompLauncherCSaveImportFile {
+    int number;                 /* positive host-defined native source number */
+    int valid;
+    char label[128];
+    char summary[256];
+} RecompLauncherCSaveImportFile;
+typedef struct RecompLauncherCSaveImportPreview {
+    int available;              /* this ROM source supports native import */
+    int state;
+    int target_exists;          /* destination saved progress already exists */
+    char path[1024];
+    char status_text[512];
+    int file_count;
+    const RecompLauncherCSaveImportFile* files; /* host-owned span of file_count entries */
+    const char* const* patterns;
+    int num_patterns;
+    const char* filter_desc;
+} RecompLauncherCSaveImportPreview;
+/* Optional native-save importer, indexed by Home ROM source. The host owns
+ * format validation, conversion, locking and transactional replacement.
+ * get is a cached snapshot on the UI thread. preview and commit run on the
+ * launcher's existing owned preparation worker, with all other provider
+ * access excluded until it joins. preview with an empty path clears only the
+ * cached picker selection. preview never changes native progress;
+ * commit revalidates and changes only the declared destination save. A started
+ * commit must finish its transaction even if the player closes the window.
+ * The provider and borrowed filter strings outlive the launcher call. The files
+ * span remains valid until the next preview/commit begins; release all views
+ * before starting that worker. Labels and summaries are NUL-terminated. */
+typedef struct RecompLauncherCSaveImportProvider {
+    void* ctx;
+    int (*get)(void* ctx, int source, RecompLauncherCSaveImportPreview* out);
+    int (*preview)(void* ctx, int source, const char* path);
+    int (*commit)(void* ctx, int source, int source_file);
+    const char* (*last_error)(void* ctx);
+} RecompLauncherCSaveImportProvider;
+
 #define RECOMP_LAUNCHER_HAS_VERIFIED_ROM_CHANGED 1
 typedef struct RecompLauncherCDeviceTest {
     int running;
@@ -1888,6 +2221,48 @@ typedef struct RecompLauncherCFixedController {
                        RecompLauncherCDeviceTest* state);
     int* input_gain_db;      // optional host-owned input boost, 0..30 dB
 } RecompLauncherCFixedController;
+/* Optional host-backed peripherals. The host owns persistence and device I/O;
+ * the launcher commits a selection only after apply returns success. All
+ * borrowed storage must outlive run_window. A zero-initialized host has no UI. */
+typedef struct {
+    const char* label;
+    int needs_image;
+} RecompLauncherCPeripheralKind;
+typedef struct {
+    int kind;
+    int read_only;
+    char image_path[1024];
+} RecompLauncherCPeripheralConfig;
+typedef struct {
+    const char* label;
+    const RecompLauncherCPeripheralKind* kinds;
+    int num_kinds;
+    RecompLauncherCPeripheralConfig config;
+    int ready; /* host validated; unavailable saved images block Launch */
+    char status[160];
+    char error[256];
+} RecompLauncherCPeripheral;
+
+/* Additional host-owned firmware/system inputs. The host validates original
+ * files, owns persistence and extraction, and reports the current verdict.
+ * Callbacks and their context must outlive the launcher. */
+#define RECOMP_LAUNCHER_HAS_SYSTEM_FILES 1
+#define RECOMP_LAUNCHER_MAX_SYSTEM_FILES 16
+typedef struct RecompLauncherCSystemFile {
+    char id[64];
+    char label[128];
+    char path[1024];
+    char status[512];
+    char file_patterns[256]; /* comma-separated picker globs */
+    int required;
+    int verified;
+} RecompLauncherCSystemFile;
+typedef struct RecompLauncherCSystemFiles {
+    void* ctx;
+    int (*count)(void* ctx);
+    int (*get)(void* ctx, int index, RecompLauncherCSystemFile* out);
+    int (*set)(void* ctx, const char* id, const char* original_path);
+} RecompLauncherCSystemFiles;
 
 typedef struct RecompLauncherCGameInfo {
     const char*    name;
@@ -1919,8 +2294,8 @@ typedef struct RecompLauncherCGameInfo {
                                           "SUPER NINTENDO". NULL => no subtitle. */
     const char*    theme;              /* built-in theme name: "psx" for the PlayStation look,
                                           NULL/other => default CRT-console theme. */
-    /* config.ini path for hotkeys and SNES launcher settings (surgical edits).
-     * NULL => "config.ini" in cwd (exe-anchored by main). SNES settings are
+    /* config.ini path for hotkeys and SNES/Wii launcher settings (surgical edits).
+     * NULL => "config.ini" in cwd (exe-anchored by main). These settings are
      * loaded and edited keys saved by recomp_launcher_run_window itself on
      * Play, Quit, and Relaunch, even if the host does not write the result.
      * Games pass their --config override here so all edits follow it.
@@ -2247,14 +2622,8 @@ typedef struct RecompLauncherCGameInfo {
      * prompt instead of the full Generate & rebuild first-run page. */
     int prepare_required_before_continue;
 
-    /* ---- portable toolchain step (appended; local codegen hosts) ----------
-     * When setup_needs_toolchain is 1, the first-run wizard shows a page to
-     * download cmake-clang-v1 or pick an offline zip before BIOS/ROM/generate.
-     * toolchain_is_ready: optional quick check (usable local cmake/clang).
-     * ensure_toolchain_with_progress: download==0 zip/cache only; 1 = download
-     * if missing; 2 = force GitHub /releases/latest (update). Empty zip_path
-     * with download==0 resolves cache only. See toolchain_update_available
-     * (appended below) for remote newer-than-local prompts. */
+    /* Retired toolchain setup fields. Kept for source/ABI compatibility;
+     * launchers ignore them and never install or probe player build tools. */
     int setup_needs_toolchain;
     int (*toolchain_is_ready)(void);
     int (*ensure_toolchain_with_progress)(
@@ -2280,16 +2649,13 @@ typedef struct RecompLauncherCGameInfo {
      * Appended for ABI stability; zero-init keeps every existing host dark. */
     int  setup_wizard_supported;
 
-    /* Optional: return 1 when the installed cmake-clang-v1 pack is older than
-     * GitHub /releases/latest (fills local/remote version strings). Wizard
-     * keeps page 0 open to prompt Update / Skip. NULL => no update checks.
-     * Appended for ABI stability. */
+    /* Retired toolchain update callback; retained for source/ABI layout and
+     * never called by the launcher. */
     int (*toolchain_update_available)(char* local_ver, size_t local_cap,
                                       char* remote_ver, size_t remote_cap);
 
-    /* Optional: after toolchain_is_ready returns 0, a short note when the host
-     * removed a broken cache (failed clang/lld smoke test). NULL/empty => none.
-     * Appended for ABI stability. */
+    /* Retired toolchain repair callback; retained for source/ABI layout and
+     * never called by the launcher. */
     const char* (*toolchain_repair_note)(void);
 
     /* Optional copy for a host-defined aspect cycle. When NULL, the row keeps
@@ -2625,7 +2991,9 @@ typedef struct RecompLauncherCGameInfo {
     /* Optional current native-save target, queried for the selected ROM and
      * staged mod choices before display/import/clear. Borrowed UTF-8 result
      * valid until the next query; null disables save operations. Never opens
-     * dialogs or commits mods. Null callback retains sram_path unchanged. */
+     * dialogs or commits mods. Null callback retains sram_path unchanged.
+     * Called every frame for display: keep it read-only. Import creates the
+     * target's missing parent folders itself. */
     const char* (*native_save_path)(void* ctx, const char* rom_path);
     void* native_save_path_ctx;
     /* Optional cartridge byte reader. Decode without changing the selected
@@ -2695,7 +3063,133 @@ typedef struct RecompLauncherCGameInfo {
      * console/host composes the ordinary save panel and opts into card tabs
      * through ControllerSpec.player_tabs. No PS1 inspector/formatter is used. */
     const RecompLauncherCCardPaths* card_paths;
+    /* Optional additional-content pack beside the main game picker. A NULL
+     * callback hides the entire row, including for legacy/multi-disc hosts.
+     * import_dlc runs on the existing prepare worker: return 1 only after
+     * validation/install/persistence succeeds, or 0 and an error message.
+     * The host owns pack identity, native saves, licenses and path persistence;
+     * the launcher never substitutes the DLC path for the boot image. The
+     * callback/context and borrowed filter strings must outlive run_window.
+     * dlc_path/status seed the row from the host's persisted installed state.
+     * NULL patterns use an all-files filter. Zero-init keeps old behavior. */
+    int (*import_dlc)(void* ctx, const char* path, char* error, size_t error_cap);
+    void* dlc_ctx;
+    const char* dlc_path;
+    const char* dlc_status;
+    const char* const* dlc_patterns;
+    int num_dlc_patterns;
+    const char* dlc_filter_desc;
+    /* System-media dashboard: friendly installed identity replaces the raw
+     * boot filename. Browse/import uses the existing prepare worker, without
+     * replacing a working boot path until import succeeds. Folder sources are
+     * optional. This capability does not enable code generation or a wizard. */
+    const char* system_media_title;
+    const char* system_media_status;
+    const char* system_media_note;
+    /* Called on the UI owner, after the prepare worker joins and before the
+     * returned boot image is verified. Safe place to refresh host identity. */
+    void (*system_media_imported)(const char* boot_path);
+    int system_media_folders;
+    /* Optional user-supplied console-key backup path for encrypted NAND
+     * sources without embedded keys. The host owns this mutable buffer. */
+    char* system_media_keys_path;
+    size_t system_media_keys_capacity;
+    /* Code-native channel-grid artwork, for a system launcher rather than a
+     * boxed game. Zero retains the existing per-game boxart behavior. */
+    int channel_grid_art;
+    const char* peripherals_title;
+    RecompLauncherCPeripheral* peripherals;
+    int num_peripherals;
+    int (*peripheral_apply)(void* ctx, int slot,
+                           const RecompLauncherCPeripheralConfig* config,
+                           char* error, size_t error_cap);
+    void* peripheral_ctx;
+    /* Optional bundled soundtracks. NULL/0 retains the folder-only MSU UI.
+     * Hosts own defaults, persistence, paths and music adapters. Custom is
+     * appended by the UI and preserves Settings.msu1_dir when switching. */
+    const RecompLauncherCMsuPack* msu1_packs;
+    int num_msu1_packs;
+    /* Opt-in host-managed discovery. The host resolves installed music; an
+     * optional managed_music provider adds live choices and import shortcuts.
+     * Without it show only the checkbox/note. Zero keeps the legacy picker. */
+    int msu1_managed;
+    /* NULL hides Custom Content. Opt-in is per game, independent of Mods;
+     * all provider strings and ctx must outlive the launcher call. */
+    const RecompLauncherCCustomContentProvider* custom_content;
+    const RecompLauncherCMusicProvider* managed_music;
+    /* ---- native host roles and virtual gameplay bindings (appended) -------
+     * native_player_count: players the host itself runs (e.g. two Game Boys
+     * sharing one world), used instead of the console profile's player
+     * ceiling; clamped to 1..RECOMP_LAUNCHER_MAX_PLAYERS. 0 keeps num_players
+     * clamped to the profile, exactly as before.
+     * virtual_button_labels / virtual_button_count: extra per-player gameplay
+     * bindings after the profile's own buttons, stored in the same
+     * Settings.player_key_bind / player_pad_bind rows. Only honoured with
+     * settings_bindings=1 on a profile without pad modes; the count is
+     * clamped so that profile buttons plus virtual buttons fit
+     * RECOMP_LAUNCHER_MAX_BINDINGS. Labels are borrowed NUL-terminated UTF-8
+     * and must outlive the launcher call; a NULL entry is drawn as "?".
+     * NULL/0 adds nothing. */
+    int native_player_count;
+    const char* const* virtual_button_labels;
+    int virtual_button_count;
+    /* NULL retains the existing one-image Home panel and launch behavior. */
+    const RecompLauncherCRomSourceProvider* rom_sources;
+    /* NULL retains the existing native-save UI and import behavior. */
+    const RecompLauncherCSaveImportProvider* save_imports;
+    /* Optional system-media key vocabulary. Required keys appear in Settings
+     * and gate Play; zero retains the optional console-backup row.
+     * The host validates/imports keys and owns the existing mutable path.
+     * Borrowed strings/patterns outlive the launcher call. No code generation
+     * or first-run wizard is enabled by these fields. */
+    const char* system_media_keys_name;
+    const char* system_media_keys_note;
+    const char* const* system_media_keys_patterns;
+    int num_system_media_keys_patterns;
+    const char* system_media_keys_filter_desc;
+    int system_media_keys_required;
+    /* Required media keys live in Settings. The host owns the path buffer,
+     * imports/forgets explicit choices and supplies initial availability. */
+    int system_media_keys_ready;
+    int (*system_media_keys_set)(const char* source,char* error,size_t capacity);
+    /* Optional, host-owned visibility preference. Zero hides original-system
+     * import and file details until explicitly enabled in Settings. */
+    int* system_media_advanced;
+    int (*system_media_advanced_set)(int enabled);
+    /* Original source name, distinct from an imported/extracted boot image.
+     * Borrowed host buffers are sampled on entry and after the worker joins.
+     * Optional DLC count describes successfully imported source files in the
+     * active profile; NULL lets the UI summarize the latest successful batch. */
+    const char* system_media_source_path;
+    const size_t* dlc_file_count;
+    /* Optional original-media preparation in the normal launcher. A selected
+     * or prefilled source is staged before verification and PLAY, using the
+     * existing preparation worker/progress surface without enabling setup or
+     * build tools. On success return the ORIGINAL source in out_path; extracted
+     * data stays host-owned. Failure/cancellation retains the previous pick.
+     * report returns zero after Cancel/close; return without publishing then.
+     * Keep callbacks/context alive until the launcher returns. Appended for
+     * statically paired source compatibility, not an older-binary size claim. */
+    int prepare_on_select;
+    int (*prepare_with_cancel)(const char* source_path,
+                               char* out_path, size_t out_cap,
+                               char* err_msg, size_t err_cap,
+                               RecompLauncherCPrepareReportFn report,
+                               void* report_ctx);
+    /* Optional extracted-folder picker beside the original-image picker.
+     * One leaf filename (e.g. "default.xbe"), never a path. The resulting
+     * file uses the same selection/preparation/verification flow. */
+    const char* rom_directory_entry;
+    /* NULL preserves the existing launcher. Required entries gate normal Play.
+     * Selection uses normal Settings; this never enables setup/build flows. */
+    const RecompLauncherCSystemFiles* system_files;
+    /* PSX: the host implements pad_mode 4 (RECOMP_LAUNCHER_PAD_MODE_ANALOG_HOLD,
+     * a DualShock held in analog mode). 0 hides that Type. Appended. */
+    int has_analog_hold_mode;
 } RecompLauncherCGameInfo;
+#define RECOMP_LAUNCHER_HAS_SELECTION_PREPARATION 1
+#define RECOMP_LAUNCHER_HAS_SYSTEM_MEDIA_KEY_OPTIONS 1
+#define RECOMP_LAUNCHER_HAS_VIRTUAL_BUTTONS 1
 #define RECOMP_LAUNCHER_HAS_HOST_CARD_PATHS 1
 #define RECOMP_LAUNCHER_HAS_NATIVE_SAVE_BYTES 1
 #define RECOMP_LAUNCHER_HAS_ASSIST_KEY_MASK 1
@@ -2735,6 +3229,7 @@ void recomp_launcher_set_n64_pak_options(unsigned options, int* choices);
  * are gone with the fields they announced; hosts that tested them simply
  * stop compiling that code.) */
 #define RECOMP_LAUNCHER_HAS_RENDER_PIPELINE 1
+#define RECOMP_LAUNCHER_HAS_DLC_PICKER 1
 #define RECOMP_LAUNCHER_HAS_NETPLAY_MODE_POLICY 1
 #define RECOMP_LAUNCHER_HAS_SNES_DISPLAY_ASPECT 1
 #define RECOMP_LAUNCHER_HAS_IN_SESSION 1
@@ -2780,6 +3275,28 @@ int recomp_launcher_run_window(const char* window_title,
                              const char* assets_dir,
                              const char* initial_rom,
                              char* out_rom_path, size_t out_rom_path_len);
+
+/* Same launcher, Play validation, edited-settings outputs and result codes as
+ * run_window, on a caller-owned persistent window. The host must initialize
+ * SDL video and create a window with SDL_WINDOW_OPENGL using the same SDL
+ * library/backend as the launcher. The window and its size, caption, visibility
+ * and focus remain host-owned, including hidden scripted runs. The launcher
+ * creates/deletes its own GL context and restores any prior current GL context;
+ * it never destroys the borrowed window or calls SDL_Quit, on any return path.
+ * The host can create its gameplay renderer on that same window after return.
+ * A NULL window or failed GL attachment returns UNAVAILABLE without creating a
+ * replacement window. window_title is retained for signature parity; the host
+ * sets the borrowed window's caption. Calls must run on the window's UI thread.
+ */
+#define RECOMP_LAUNCHER_HAS_BORROWED_WINDOW 1
+struct SDL_Window;
+int recomp_launcher_run_on_window(struct SDL_Window* window,
+                                 const char* window_title,
+                                 RecompLauncherCSettings* io,
+                                 const RecompLauncherCGameInfo* game,
+                                 const char* assets_dir,
+                                 const char* initial_rom,
+                                 char* out_rom_path, size_t out_rom_path_len);
 
 /* Optional host adoption: consume only launcher switches before the host's
  * own argument parser. Stop at --; leave every other argument in order.
@@ -2851,7 +3368,7 @@ typedef struct RecompLauncherCHostControls {
     const char *(*field_changed)(void *ctx, int field_index);
     int (*get_input)(void *ctx, RecompLauncherCHostInput *out);
     int (*set_input)(void *ctx, const RecompLauncherCHostInput *selection);
-    int legacy_xinput;
+    int legacy_xinput; /* Reserved for ABI compatibility; numbered slots are no longer offered. */
     int show_audio_enable;
     int hide_skip_launcher;
 } RecompLauncherCHostControls;

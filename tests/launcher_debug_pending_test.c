@@ -7,12 +7,55 @@
 static int mutations, failures;
 static int assist_action = -1;
 static bool assist_gamepad;
+/* These providers are absent in this parser fixture. Unexpected mutation
+ * calls fail the fixture instead of manufacturing successful product work. */
+static void unexpected_provider(void) { abort(); }
+int launcher_model_rom_source_count(const LauncherModel* m) { (void)m; return 0; }
+bool launcher_model_custom_content_busy(const LauncherModel* m) { (void)m; return false; }
+void launcher_model_save_import_preview(LauncherModel* m,int source,const char* path) {
+    (void)m;(void)source;(void)path;unexpected_provider();
+}
+bool launcher_model_save_import_select_file(LauncherModel* m,int source,int file) {
+    (void)m;(void)source;(void)file;unexpected_provider();return false;
+}
+bool launcher_model_save_import_request_confirm(LauncherModel* m,int source) {
+    (void)m;(void)source;unexpected_provider();return false;
+}
+bool launcher_model_save_import_confirm(LauncherModel* m,int source) {
+    (void)m;(void)source;unexpected_provider();return false;
+}
+void launcher_model_save_import_cancel(LauncherModel* m) { (void)m;unexpected_provider(); }
+bool launcher_model_set_system_file(LauncherModel* m,const char* id,const char* path) {
+    (void)m;(void)id;(void)path;unexpected_provider();return false;
+}
+bool launcher_model_custom_content_import(LauncherModel* m,const char* type,
+    const char* path,const char* name) {
+    (void)m;(void)type;(void)path;(void)name;unexpected_provider();return false;
+}
+bool launcher_model_custom_content_review_submit(LauncherModel* m) {
+    (void)m;unexpected_provider();return false;
+}
+bool launcher_model_custom_content_review_cancel(LauncherModel* m) {
+    (void)m;unexpected_provider();return false;
+}
 void launcher_model_import_mod_resource(LauncherModel* m, const char* pkg,
     const char* feature, const char* resource, const char* path) {
     (void)m; (void)pkg; (void)feature; (void)resource; (void)path; ++mutations;
 }
 
 void launcher_model_import_sram(LauncherModel* m, const char* src) { (void)m; (void)src; ++mutations; }
+void launcher_model_start_prepare_disc(LauncherModel* m, const char* path) { (void)m; (void)path; ++mutations; }
+bool launcher_model_set_peripheral(LauncherModel* m, int slot,
+    const RecompLauncherCPeripheralConfig* config) {
+    (void)m; (void)slot; (void)config; ++mutations; return true;
+}
+void launcher_model_import_dlc(LauncherModel* m, const char* path) { (void)m; (void)path; ++mutations; }
+void launcher_model_import_dlcs(LauncherModel* m,const char* const* paths,size_t count) {
+    (void)m;(void)paths;(void)count;++mutations;
+}
+bool launcher_model_set_system_media_key_path(LauncherModel* m,const char* path) {
+    (void)m;(void)path;++mutations;return true;
+}
 void launcher_model_set_view(LauncherModel* m, LngView view) { ++mutations; m->view = view; }
 void launcher_model_begin_capture(LauncherModel* m, int button) { ++mutations; m->capture_btn = button; }
 void launcher_model_begin_pad_capture(LauncherModel* m, int button) { ++mutations; m->capture_btn = button; m->capture_pad = true; }
@@ -25,6 +68,9 @@ void launcher_model_set_card_tab(LauncherModel* m, int tab) { (void)m; (void)tab
 void launcher_model_select_start(LauncherModel* m, int idx) { (void)m; (void)idx; ++mutations; }
 void launcher_model_select_disc(LauncherModel* m, int idx) { (void)m; (void)idx; ++mutations; }
 void launcher_platform_refresh_metrics(LauncherPlatform* p) { (void)p; }
+bool launcher_model_launch_announced(const LauncherModel* m) {
+    return m && m->launch_pending != 0;
+}
 static void check(int ok, const char* what) {
     if (!ok) { fprintf(stderr, "FAIL: %s\n", what); ++failures; }
 }

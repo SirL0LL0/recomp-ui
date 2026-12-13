@@ -61,9 +61,13 @@ set(_RUI_CONSOLE_ASSETS_gb
 # GBC uses the same runtime asset family as GB.
 set(_RUI_CONSOLE_ASSETS_gbc ${_RUI_CONSOLE_ASSETS_gb})
 
-# The Virtual Boy launcher profile uses common assets and host-supplied art.
-# Keep its explicit family valid without staging another console's images.
-set(_RUI_CONSOLE_ASSETS_vb)
+# Virtual Boy owns its controller diagram and stereoscopic red brand mark.
+set(_RUI_CONSOLE_ASSETS_vb
+    "${RUI_ASSETS}/consoles/vb/img/pad_vb.tga"
+    "${RUI_ASSETS}/consoles/vb/img/brand_vb.tga")
+
+# Dreamcast currently uses common chrome and host-provided controller art.
+set(_RUI_CONSOLE_ASSETS_dreamcast)
 
 set(_RUI_CONSOLE_ASSETS_nds
     "${RUI_ASSETS}/consoles/nds/img/pad_nds.tga"
@@ -76,11 +80,18 @@ set(_RUI_CONSOLE_ASSETS_ps2
 set(_RUI_CONSOLE_ASSETS_3do "")
 set(_RUI_CONSOLE_ASSETS_psvita "")
 set(_RUI_CONSOLE_ASSETS_3ds "")
+set(_RUI_CONSOLE_ASSETS_smsgg "")
 set(_RUI_CONSOLE_ASSETS_psp)
 set(_RUI_CONSOLE_OPTIONAL_ASSETS_psp
     "${RUI_ASSETS}/consoles/psp/img/boxart.jpg"
     "${RUI_ASSETS}/consoles/psp/img/BOXART-NOTICE.md")
-set(_RUI_CONSOLE_IDS psp snes psx gba n64 nes genesis gb nds vb cdi ps2 3do psvita 3ds)
+set(_RUI_CONSOLE_ASSETS_saturn
+    "${RUI_ASSETS}/consoles/saturn/img/pad_saturn.jpg")
+set(_RUI_CONSOLE_ASSETS_gamecube)
+set(_RUI_CONSOLE_ASSETS_wii)
+# Xbox hosts supply their own licensed controller photo and title artwork.
+set(_RUI_CONSOLE_ASSETS_xbox)
+set(_RUI_CONSOLE_IDS psp snes psx gba n64 nes genesis gb nds vb cdi ps2 3do psvita 3ds smsgg saturn dreamcast gamecube wii xbox)
 set(_RUI_ACCEPTED_CONSOLE_IDS ${_RUI_CONSOLE_IDS} gbc)
 
 function(_recomp_ui_resolve_console_assets OUT_VAR CONSOLE)

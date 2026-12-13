@@ -12,8 +12,16 @@
 //   mod-select:N                          select a provider feature by index
 //   mod-option:ID:VALUE                    set the selected feature's option
 //   resource-import:ID:PATH                import a selected feature resource
+//   system-file:ID|PATH                    select a host system file, no OS dialog
 //   wait-ready                            wait for an owned preparation job
-//   import-save:PATH                      import a native save as the Saves row does
+//   play                                  press PLAY through its normal launch gate
+//   import-save:PATH                      preview selected game's native save (legacy: import SRAM)
+//   import-save-source:N                  select Home game tab N (0-based)
+//   import-save-file:N                    choose valid host-listed native source N
+//   import-save-review                    open the normal import confirmation
+//   import-save-confirm                   confirm replacement of the selected destination save
+//   import-save-cancel                    cancel confirmation without changing progress
+//   view:custom_content                  requires host content-provider opt-in
 //   player:0|1                           which player the controller view edits
 //   tab:N                                open player N's tab on the dashboard (0-based)
 //   cardtab:N                            open memory card N's tab on the dashboard (0-based)
@@ -26,6 +34,7 @@
 //   netplay:play                         use the normal host Play action/gate
 //   netplay:wait-start                   await the host's normal launch
 //   netplay:leave                        leave through the normal room action
+//   dlc:PATH                             import a prefilled optional DLC pack
 //   size:WxH                             resize the window (tests live reflow)
 //   click:X,Y[,BUTTON]                   synthetic SDL click (default left)
 //   key:escape                           synthetic key press
@@ -33,6 +42,8 @@
 //   padbutton:BUTTON                     synthetic gamepad button press
 //   padaxis:AXIS,VALUE                   synthetic gamepad axis event
 //   wait:N                               idle N frames (let layout settle)
+//   content-import:TYPE|PATH|TITLE        import through host API, no OS picker
+//   content-submit / content-cancel       confirm or cancel the review
 //   shot:PATH                            write a PNG of the current frame
 //   quit                                 exit the launcher
 //
@@ -70,6 +81,10 @@ void launcher_debug_init_script(const char* script);
  * Return 0 while the real room is pending, 1 when done, -1 on invalid/refused.
  * This is only consulted for netplay: commands in an explicit LNG_SCRIPT. */
 void launcher_debug_set_netplay_handler(int (*handler)(LauncherModel*, const char*));
+/* Same action as the backend's PLAY button. Nonzero means accepted. */
+void launcher_debug_set_play_handler(int (*handler)(LauncherModel*));
+/* Also called when asynchronous preparation completes between debug steps. */
+void launcher_debug_note_launch(void);
 
 // Advance the script by one frame. Call once per frame AFTER rendering and
 // BEFORE presenting, so `shot:` captures the completed frame. Sets
